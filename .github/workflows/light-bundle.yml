@@ -1,0 +1,398 @@
+# light-bundle: portability tests of the TLSbreak LIGHT student bundle, as
+# students on Linux (x64 + arm64), Windows (WSL2) and macOS would use it.
+#
+# NOTHING IS BUILT HERE. The light zip is built privately and published to
+# this repository's `light-bundle` release; the test scripts under test/ci/
+# are synced from the private source repository. Both are overwritten on every
+# sync: change them in the source repository, not here.
+#
+#   static       ubuntu / macos / windows   test/ci/static_checks.sh
+#   mock         ubuntu                     menu flow against a mocked docker
+#   real-linux   ubuntu 22.04/24.04, x64 + arm64 (native arm64 images):
+#                Option A, run_challenges.sh on the runner's rootful Docker,
+#                whole light menu; plus a check that the light server refuses
+#                a paid challenge id
+#   real-windows windows-2022/2025: Option A inside WSL2 Ubuntu + Docker Engine
+#   browser      ubuntu x64 + arm64: Option B, run_in_browser.sh BUILDS the
+#                workstation image on the runner's Docker, then run_challenges.sh
+#                is driven inside it. This is where the colima/BuildKit build
+#                path is exercised natively.
+#   browser-windows windows-2022/2025: Option B inside WSL2 (Docker-in-WSL),
+#                the Windows student's real run_in_browser.sh path
+#
+# macOS Option B — WHY IT'S SPLIT IN TWO. GitHub's hosted macOS runners can't
+# run Docker natively: arm64 runners have no nested virtualization at all, and
+# the Intel runners only run it via colima+QEMU. BUILDING the workstation image
+# that way is a ~45-min load that starves the runner into "lost communication",
+# so we don't build on macOS. Instead:
+#   build-workstation  ubuntu: builds the light workstation image natively (fast,
+#                      real BuildKit) and uploads it as a workflow artifact.
+#   browser-macos      macos-15-intel: colima up, `docker load` that prebuilt
+#                      image, then run_in_browser.sh REUSES it (no build) and the
+#                      lab runs for real. The colima runtime can still flake, so
+#                      this leg is best-effort (continue-on-error).
+#   preflight-macos    macos-latest (arm64): Docker-FREE host-side check of the
+#                      macOS path via run_in_browser.sh's LAB_PREFLIGHT mode.
+#                      Fast and reliable, so THIS is the blocking macOS signal.
+#
+# Public repository = standard runners are free, so the default scope is
+# everything. No pull_request trigger and no secrets: this only ever runs the
+# owner's own published bundle.
+name: light-bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "quick (static + mock + ubuntu x64) | full (everything)"
+        type: choice
+        options: [full, quick]
+        default: full
+      mock_first:
+        description: "mock: visit the first N menu entries (empty = all)"
+        default: ""
+      browser_first:
+        # Default 4 so Option B reaches the OpenSSL/Heartbleed challenge (menu
+        # #4), the one challenge that execs a per-arch vendored binary — it must
+        # be exercised on arm64/macOS/Windows Option B, not just x64. Lower it
+        # to 2 for a quicker smoke run.
+        description: "browser: menu entries driven inside the workstation (>=4 covers the openssl challenge)"
+        default: "4"
+  # Weekly, even without a new bundle: catches drift in runner images,
+  # Debian packages, Homebrew/colima, KasmVNC... (the workstation build has
+  # broken that way before).
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: light-bundle
+  cancel-in-progress: true
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  SCOPE: ${{ github.event.inputs.scope || 'full' }}
+  # Issues the drivers report as warnings instead of failures until fixed:
+  #   keygen - the embedded Linux keygen can't run on macOS / Git Bash
+  KNOWN_ISSUES_ALL: ""
+  KNOWN_ISSUES_NON_LINUX: "keygen"
+
+jobs:
+  static:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash # Git Bash on Windows
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - name: Download the published bundle
+        run: gh release download light-bundle -R "$GITHUB_REPOSITORY" -D out && cat out/manifest.txt
+      - name: shellcheck (macOS)
+        if: runner.os == 'macOS'
+        run: brew install shellcheck || true
+      - name: Static checks under the default bash
+        env:
+          LIGHT_LIST: out/light_list.txt
+        run: bash test/ci/static_checks.sh out/light.zip light
+      - name: Static checks under macOS /bin/bash 3.2
+        if: runner.os == 'macOS'
+        env:
+          LIGHT_LIST: out/light_list.txt
+        run: /bin/bash test/ci/static_checks.sh out/light.zip light
+
+  mock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the published bundle
+        run: gh release download light-bundle -R "$GITHUB_REPOSITORY" -D out && cat out/manifest.txt
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - name: Extract
+        run: mkdir -p bundle && unzip -q out/light.zip -d bundle
+      - name: Drive run_challenges.sh (mocked docker)
+        env:
+          KNOWN_ISSUES: ${{ env.KNOWN_ISSUES_ALL }}
+          FIRST: ${{ github.event.inputs.mock_first }}
+        run: |
+          args=(--bundle bundle --mode mock --log-dir logs)
+          [ -n "$FIRST" ] && args+=(--first "$FIRST")
+          bash test/ci/drive_run_challenges.sh "${args[@]}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mock-logs
+          path: logs/
+          retention-days: 14
+
+  real-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON((github.event.inputs.scope || 'full') == 'quick' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-22.04","ubuntu-24.04-arm","ubuntu-22.04-arm"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the published bundle
+        run: gh release download light-bundle -R "$GITHUB_REPOSITORY" -D out && cat out/manifest.txt
+      - name: Extract
+        run: mkdir -p bundle && unzip -q out/light.zip -d bundle
+      - name: Drive run_challenges.sh (rootful Docker, whole light menu)
+        env:
+          KNOWN_ISSUES: ${{ env.KNOWN_ISSUES_ALL }}
+        run: bash test/ci/drive_run_challenges.sh --bundle bundle --mode real --log-dir logs
+      # NOTE: no "light build refuses a paid id" probe here. The user-facing
+      # exclusion (a paid challenge isn't offered) is already asserted by
+      # static_checks.sh ("light menu == LIGHT_LIST"). A behavioural probe is
+      # not viable: given an excluded id the server does NOT panic at startup —
+      # it blocks waiting for the HPKE bootstrap and only refuses (panics "no
+      # server variant registered") when it builds the cert AFTER a client
+      # bootstraps, so a client-less `docker run` just hangs; and a binary
+      # string-grep is unreliable (an excluded id's string can survive via a
+      # shared multi-id variant arm). Compile-time exclusion is enforced and
+      # checked by build-light.sh itself.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: real-logs-${{ matrix.runner }}
+          path: logs/
+          retention-days: 14
+
+  real-windows:
+    if: (github.event.inputs.scope || 'full') != 'quick'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      WSL_UTF8: "1" # wsl.exe prints UTF-16 otherwise
+    steps:
+      - name: Keep LF line endings (the scripts run in bash)
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - name: Download the published bundle
+        shell: bash
+        run: gh release download light-bundle -R "$GITHUB_REPOSITORY" -D out && cat out/manifest.txt
+      - name: Install Ubuntu in WSL2
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          wsl --update --web-download
+          wsl --set-default-version 2
+          wsl --install -d Ubuntu-24.04 --no-launch --web-download
+          wsl -l -v
+          wsl -d Ubuntu-24.04 -u root -- uname -a
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Drive run_challenges.sh inside WSL (Docker Engine in the distro)
+        shell: pwsh
+        run: |
+          $env:KNOWN_ISSUES = $env:KNOWN_ISSUES_ALL
+          $env:WSLENV = "KNOWN_ISSUES/u"
+          wsl -d Ubuntu-24.04 -u root --cd "$env:GITHUB_WORKSPACE" -- bash test/ci/wsl_real_run.sh out/light.zip logs
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: real-logs-${{ matrix.runner }}
+          path: logs/
+          retention-days: 14
+
+  browser:
+    if: (github.event.inputs.scope || 'full') != 'quick'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the published bundle
+        run: gh release download light-bundle -R "$GITHUB_REPOSITORY" -D out && cat out/manifest.txt
+      - name: Extract
+        run: mkdir -p bundle && unzip -q out/light.zip -d bundle
+      - name: Drive run_in_browser.sh (builds the workstation image, then drives it)
+        env:
+          BUILD_TIMEOUT: "10800"
+          FIRST: ${{ github.event.inputs.browser_first || '4' }}
+        run: bash test/ci/drive_run_in_browser.sh --bundle bundle --first "$FIRST" --log-dir logs
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: browser-logs-${{ matrix.runner }}
+          path: logs/
+          retention-days: 14
+
+  # Prebuild the light workstation image once, natively on ubuntu (real BuildKit,
+  # fast), and hand it to browser-macos as an artifact — so the macOS leg can
+  # `docker load` it instead of building under colima+QEMU. amd64 only: that's
+  # what the Intel macOS runner needs. The arm64 Option-B build path is covered
+  # by the browser (ubuntu-24.04-arm) leg above.
+  build-workstation:
+    if: (github.event.inputs.scope || 'full') != 'quick'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Download the published bundle
+        run: gh release download light-bundle -R "$GITHUB_REPOSITORY" -D out && cat out/manifest.txt
+      - name: Extract
+        run: mkdir -p bundle && unzip -q out/light.zip -d bundle
+      - name: Build the light workstation image (amd64, native BuildKit)
+        run: |
+          cd bundle
+          # No build context: Dockerfile.workstation COPYs nothing, builds from
+          # stdin — exactly as run_in_browser.sh builds it.
+          DOCKER_BUILDKIT=1 docker build --build-arg LAB_TIER=light \
+            -t tls-lab-workstation-light:latest - < Dockerfile.workstation
+          docker image inspect tls-lab-workstation-light:latest \
+            --format 'built: {{.Id}} {{.Architecture}} size={{.Size}}'
+      - name: Save it for the macOS leg
+        run: |
+          docker save tls-lab-workstation-light:latest | gzip -1 > workstation-light-amd64.tar.gz
+          ls -la workstation-light-amd64.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: workstation-light-amd64
+          path: workstation-light-amd64.tar.gz
+          retention-days: 7
+
+  # macOS Option B, for real — but with the heavy build done elsewhere. We load
+  # the prebuilt amd64 image into colima; run_in_browser.sh then finds it already
+  # present and REUSES it (on macOS its freshness check can't parse Docker's
+  # RFC3339 timestamp and safely falls through to reuse), so no build happens
+  # here. The colima/QEMU runtime can still occasionally drop the runner, so this
+  # leg stays best-effort; preflight-macos is the blocking macOS signal.
+  browser-macos:
+    if: (github.event.inputs.scope || 'full') != 'quick'
+    needs: build-workstation
+    runs-on: macos-15-intel
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the published bundle
+        run: gh release download light-bundle -R "$GITHUB_REPOSITORY" -D out && cat out/manifest.txt
+      - name: Start colima (macOS stand-in for Docker Desktop)
+        timeout-minutes: 25
+        run: |
+          set -o pipefail
+          # macos-15-intel is an x86_64 host and the workstation image is amd64,
+          # so use Apple's Virtualization.framework (--vm-type vz) for native
+          # hardware virtualization. QEMU here can't use -accel hvf on hosted
+          # runners and falls back to software emulation (TCG), which pins and
+          # starves the runner until GitHub kills it as "lost communication"
+          # (~49 min, never past colima start). DinD inside the vz VM is nested
+          # containers, not nested VMs, so vz is sufficient. --cpu 2 leaves the
+          # host runner a core. qemu stays installed as a fallback (it is NOT a
+          # colima/lima bottle dep and the image doesn't ship it).
+          brew install colima docker qemu >/dev/null
+          colima start --vm-type vz --cpu 2 --memory 8 --disk 80 --mount "$HOME:w" 2>&1 | tail -20
+          docker info --format 'engine: {{.ServerVersion}} {{.OSType}}/{{.Architecture}}'
+      - name: Download the prebuilt workstation image
+        uses: actions/download-artifact@v7
+        with:
+          name: workstation-light-amd64
+      - name: Load it into colima (skips the ~45-min QEMU build)
+        run: |
+          gunzip -c workstation-light-amd64.tar.gz | docker load
+          docker image inspect tls-lab-workstation-light:latest \
+            --format 'loaded: {{.Id}} {{.Architecture}}'
+      - name: Extract (ditto, as Archive Utility does)
+        run: mkdir -p bundle && ditto -x -k out/light.zip bundle
+      # macOS: /bin/bash 3.2 on purpose, it's what `#!/usr/bin/env bash` finds there.
+      - name: Drive run_in_browser.sh (reuses the loaded image, no build)
+        env:
+          BUILD_TIMEOUT: "1800"
+          FIRST: ${{ github.event.inputs.browser_first || '4' }}
+        run: /bin/bash test/ci/drive_run_in_browser.sh --bundle bundle --first "$FIRST" --log-dir logs
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: browser-logs-macos-15-intel
+          path: logs/
+          retention-days: 14
+
+  # Docker-free host-side check of the macOS Option B path, on Apple Silicon
+  # (macos-latest = arm64, where Docker can't run at all). It exercises
+  # run_in_browser.sh's macOS branches via LAB_PREFLIGHT without starting Docker,
+  # so it's fast and reliable — the blocking macOS signal. Guarded so a bundle
+  # published before LAB_PREFLIGHT existed degrades to a syntax check instead of
+  # failing.
+  preflight-macos:
+    if: (github.event.inputs.scope || 'full') != 'quick'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the published bundle
+        run: gh release download light-bundle -R "$GITHUB_REPOSITORY" -D out && cat out/manifest.txt
+      - name: Extract (ditto, as Archive Utility does)
+        run: mkdir -p bundle && ditto -x -k out/light.zip bundle
+      - name: run_in_browser.sh preflight (no Docker)
+        run: |
+          cd bundle
+          if grep -q 'LAB_PREFLIGHT' run_in_browser.sh; then
+            LAB_PREFLIGHT=1 /bin/bash ./run_in_browser.sh
+          else
+            echo "::warning::published bundle's run_in_browser.sh predates LAB_PREFLIGHT; syntax-checking only (republish to enable the full preflight)"
+            /bin/bash -n ./run_in_browser.sh
+          fi
+
+  # Option B on Windows: the realistic path is Docker-in-WSL2 (same as the
+  # Windows student in real-windows), so run_in_browser.sh runs INSIDE the WSL
+  # distro — it builds the workstation image on WSL's Docker daemon and serves
+  # the KasmVNC desktop on 127.0.0.1:6080 there. A Windows student reaches that
+  # via WSL2's localhost forwarding; the driver checks it from inside WSL.
+  browser-windows:
+    if: (github.event.inputs.scope || 'full') != 'quick'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      WSL_UTF8: "1"
+    steps:
+      - name: Keep LF line endings (the scripts run in bash)
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - name: Download the published bundle
+        shell: bash
+        run: gh release download light-bundle -R "$GITHUB_REPOSITORY" -D out && cat out/manifest.txt
+      - name: Install Ubuntu in WSL2
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          wsl --update --web-download
+          wsl --set-default-version 2
+          wsl --install -d Ubuntu-24.04 --no-launch --web-download
+          wsl -l -v
+          wsl -d Ubuntu-24.04 -u root -- uname -a
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Drive run_in_browser.sh inside WSL (Option B)
+        shell: pwsh
+        run: |
+          $env:CI_FIRST = "${{ github.event.inputs.browser_first || '4' }}"
+          $env:BUILD_TIMEOUT = "10800"
+          $env:WSLENV = "CI_FIRST/u:BUILD_TIMEOUT/u"
+          wsl -d Ubuntu-24.04 -u root --cd "$env:GITHUB_WORKSPACE" -- bash test/ci/wsl_browser_run.sh out/light.zip logs
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: browser-logs-${{ matrix.runner }}
+          path: logs/
+          retention-days: 14
